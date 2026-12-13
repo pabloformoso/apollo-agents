@@ -234,7 +234,10 @@ Ports 4010/4020 are the live prod stack — dev servers go on 4011/4021.
   install with NO controller configured (ACE just served the download,
   and nothing can say it is idle) all answer **200, bench intact,
   `critique: null` + a `note` saying why**. Remote providers (Anthropic,
-  Azure, LiteLLM) and `mock` skip the check — no controller call. It is
+  Azure, LiteLLM) and `mock` skip the check — no controller call (LiteLLM
+  because nothing behind it can JIT-load; on jarvis it fails while ACE runs
+  instead, and the read is then `null`, not failed over — see "Local LLM →
+  Azure failover"). It is
   checked after the bench, so a verdict-less take never asks. It does
   NOT fail over to Azure: that would be a paid call per Score click. A
   check-then-ask window remains (ACE starting in the ≤15 s after a
@@ -1383,16 +1386,47 @@ has to know.
   and LM Studio then answered `400 Failed to load model
   "google/gemma-4-e4b"` — briefs parsed to all-null. The SDK retries
   connection errors and 5xx, never a 400.
-- **Where it applies:** every call bound for the LOCAL endpoint
-  (`AGENT_PROVIDER=ollama`): `pipeline._run_openai_streaming` (planner,
-  critic, guard, editor, validator AND the live DJ), `brief_parser`,
-  the generator critique, and the CLI `agent/run.py`. NOT the LiteLLM
-  proxy (not ours) and NOT the Algorave Mind — its LLM call lives in the
-  host-side playground behind a residency gate; that is its own change.
+- **Where it applies:** every call bound for a `FAILOVER_PROVIDERS`
+  endpoint — LM Studio (`AGENT_PROVIDER=ollama`) and, since 2026-12-13,
+  jarvis's own LiteLLM (`AGENT_PROVIDER=litellm`):
+  `pipeline._run_openai_streaming` (planner, critic, guard, editor,
+  validator AND the live DJ), `brief_parser` and the CLI `agent/run.py`.
+  The generator critique fails over on LM Studio ONLY (below). NOT the
+  Algorave Mind — its LLM call lives in the host-side playground behind a
+  residency gate; that is its own change.
+- **Why LiteLLM joined (2026-12-13).** The main LLM moved to
+  `qwen4-35b-a3b`, served 24/7 by a llama-server on the shared GPU
+  (`qwen4-factoria.service`, another project's) and published by jarvis's
+  `litellm-sf` gateway. That upstream is STOPPED whenever ACE needs the
+  card, and the gateway carries no fallbacks by design — its rule is "one
+  name, one backend, no aliases", so a request for `qwen4-35b-a3b` is
+  answered by qwen4 or fails. The old "the LiteLLM proxy is not ours"
+  exclusion predates owning the gateway.
+- **`LOCAL_PROVIDERS` and `FAILOVER_PROVIDERS` answer different
+  questions — keep them apart.** `LOCAL_PROVIDERS` (ollama, lmstudio) is
+  "a request here can JIT-load a model on the GPU beside ACE", and the
+  critique's ACE gate keys on it. LiteLLM cannot JIT-load anything (its
+  upstream is a fixed server), so it is in `FAILOVER_PROVIDERS` only.
+- **The critique does NOT fail over on LiteLLM**, on purpose. On LM Studio
+  the ACE gate has already kept the read away while ACE holds the GPU, so
+  an outage there is a real one. On LiteLLM the commonest outage IS ACE —
+  qwen4 stopped so ACE can run, which is exactly when takes get scored —
+  so failing over would be a paid Azure call per Score click, the trade
+  the gate exists to refuse. It answers `critique: null` instead.
 - **What counts as down** (`is_local_outage`): connection/timeout, 5xx,
-  404, 429, and a 400/422 whose text says the model will not load. A
+  404, 408, 429, and a 400/422 whose text says the model will not load. A
   request the model understood and refused is NOT re-sent — it would fail
-  the same way on Azure and cost money doing it.
+  the same way on Azure and cost money doing it. The 408 is LiteLLM's
+  (1.97 maps an upstream timeout to `litellm.Timeout` → 408; an unreachable
+  upstream is a 500; its "No deployments available" cooldown error has no
+  status of its own and leaves as a 5xx).
+- **A BUSY qwen4 can fail over too.** The llama-server runs
+  `--parallel 1` and is shared with the factoría, so an Apollo request can
+  queue behind theirs. Past the client's budget (`local_timeout()`: 90 s
+  between bytes for the pipeline and the CLI; the brief's own 45 s) that is
+  a timeout, which trips the breaker and sends Apollo to Azure for the
+  cooldown. Deliberate: a live set that waits minutes for a turn is worse
+  than a paid one.
 - **The breaker is process-wide**: one outage sends every call to Azure for
   `APOLLO_LLM_FAILOVER_COOLDOWN_SEC` (120 s), then local is tried again.
   Without it the live DJ would pay the local timeout on every turn. Log

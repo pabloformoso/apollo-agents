@@ -57,11 +57,22 @@ def azure_env(monkeypatch):
         _status_error(openai.RateLimitError, 429, "slow down"),
         load_failed_400(),
         _status_error(openai.BadRequestError, 400, "No models loaded. Please load a model"),
+        # LiteLLM 1.97: an upstream timeout is litellm.Timeout -> 408.
+        _status_error(openai.APIStatusError, 408, "litellm.Timeout: Connection timed out"),
     ],
-    ids=["connect", "timeout", "500", "404", "429", "400-load", "400-none-loaded"],
+    ids=["connect", "timeout", "500", "404", "429", "400-load", "400-none-loaded", "408-litellm"],
 )
 def test_outages_fail_over(exc):
     assert llm_failover.is_local_outage(exc)
+
+
+def test_litellm_fails_over_but_is_not_a_local_gpu_provider():
+    # Two different questions, two sets. The critique's ACE gate keys on
+    # LOCAL_PROVIDERS (a request to LM Studio can JIT-load a model beside
+    # ACE); a LiteLLM request cannot, but it goes down with its upstream.
+    assert "litellm" in llm_failover.FAILOVER_PROVIDERS
+    assert "litellm" not in llm_failover.LOCAL_PROVIDERS
+    assert llm_failover.LOCAL_PROVIDERS <= llm_failover.FAILOVER_PROVIDERS
 
 
 @pytest.mark.parametrize(
@@ -182,6 +193,11 @@ def _raise(exc):
     return _b
 
 
+def _attempts(calls):
+    """The completion calls in order, without the client constructions."""
+    return [label for label, _ in calls if not label.endswith(":init")]
+
+
 # ── brief_parser — the call that failed at the demo ───────────────────────
 
 
@@ -202,6 +218,48 @@ def test_brief_parser_fails_over_on_load_failure(azure_env, monkeypatch):
     assert parsed["duration_min"] == 90
     azure_call = next(k for label, k in calls if label == "azure")
     assert azure_call["model"] == "gpt-4o"  # never the LM Studio name
+
+
+#: What jarvis's LiteLLM answers when qwen4's llama-server is stopped (ACE
+#: has the GPU): the upstream connection error, mapped to a 500.
+UPSTREAM_DOWN = "litellm.APIConnectionError: OpenAIException - Connection error."
+
+
+def test_brief_parser_fails_over_on_litellm_upstream_down(azure_env, monkeypatch):
+    from web.backend import brief_parser
+
+    monkeypatch.setenv("AGENT_PROVIDER", "litellm")
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://litellm:4001/v1")
+    monkeypatch.setenv("AGENT_MODEL", "qwen4-35b-a3b")
+    monkeypatch.delenv("BRIEF_MODEL", raising=False)
+    calls: list = []
+    down = _status_error(openai.InternalServerError, 500, UPSTREAM_DOWN)
+    monkeypatch.setattr(openai, "OpenAI", _sync_client(_raise(down), calls, "local"))
+    reply = '{"genre": "deep house", "duration_min": 60}'
+    monkeypatch.setattr(openai, "AzureOpenAI", _sync_client(lambda k: _Resp(reply), calls, "azure"))
+
+    parsed = brief_parser.parse("an hour of deep house")
+
+    assert parsed["genre"] == "deep house"
+    assert _attempts(calls) == ["local", "azure"]
+    assert next(k for label, k in calls if label == "local")["model"] == "qwen4-35b-a3b"
+    assert next(k for label, k in calls if label == "azure")["model"] == "gpt-4o"
+
+
+def test_brief_parser_on_litellm_does_not_resend_a_bad_request(azure_env, monkeypatch):
+    # A request the gateway understood and refused is not an outage: Azure
+    # would refuse it too, and charge for the privilege.
+    from web.backend import brief_parser
+
+    monkeypatch.setenv("AGENT_PROVIDER", "litellm")
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://litellm:4001/v1")
+    calls: list = []
+    bad = _status_error(openai.BadRequestError, 400, "litellm.ContextWindowExceededError: too long")
+    monkeypatch.setattr(openai, "OpenAI", _sync_client(_raise(bad), calls, "local"))
+    monkeypatch.setattr(openai, "AzureOpenAI", _sync_client(lambda k: _Resp("{}"), calls, "azure"))
+
+    assert brief_parser.parse("an hour of deep house")["genre"] is None
+    assert _attempts(calls) == ["local"]
 
 
 def test_brief_parser_without_failover_still_degrades_to_null(monkeypatch):
@@ -234,7 +292,10 @@ def test_critique_fails_over(azure_env, monkeypatch):
 
 
 def test_critique_on_litellm_does_not_fail_over(azure_env, monkeypatch):
-    # The failover is for the LOCAL model; the LiteLLM proxy is not ours.
+    # Unlike the brief and the DJ: on jarvis's LiteLLM the usual outage is
+    # qwen4 stopped FOR ACE — exactly when takes are scored — so failing
+    # over would be a paid Azure call per Score click. The read is
+    # advisory; the caller turns this into ``critique: null``.
     from web.backend import generator
 
     monkeypatch.setenv("LITELLM_BASE_URL", "http://proxy/v1")
@@ -345,12 +406,13 @@ def test_pipeline_stream_non_outage_propagates(azure_env, monkeypatch):
         _drive(pl)
 
 
-def test_pipeline_dispatcher_only_fails_over_on_the_local_provider(monkeypatch):
+def test_pipeline_dispatcher_fails_over_on_lm_studio_and_litellm(monkeypatch):
     from web.backend import pipeline as pl
 
     seen = {}
 
     async def fake(*args, **kwargs):
+        seen.clear()
         seen.update(kwargs)
         return ""
 
@@ -359,10 +421,46 @@ def test_pipeline_dispatcher_only_fails_over_on_the_local_provider(monkeypatch):
     asyncio.run(pl.run_agent_streaming("s", [], [], {}, lambda e: None))
     assert seen["failover"] is True
 
+    # The live DJ on qwen4 behind jarvis's LiteLLM: a set must survive
+    # qwen4 being stopped for ACE.
     monkeypatch.setattr(pl, "_PROVIDER", "litellm")
     monkeypatch.setenv("LITELLM_BASE_URL", "http://proxy/v1")
     asyncio.run(pl.run_agent_streaming("s", [], [], {}, lambda e: None))
-    assert seen["failover"] is False
+    assert seen["failover"] is True
+    assert seen["base_url"] == "http://proxy/v1"
+
+    # Azure itself has nowhere to fail over to.
+    monkeypatch.setattr(pl, "_PROVIDER", "azure")
+    asyncio.run(pl.run_agent_streaming("s", [], [], {}, lambda e: None))
+    assert "failover" not in seen and "base_url" not in seen
+
+
+def test_pipeline_stream_on_litellm_fails_over_when_the_upstream_is_down(azure_env, monkeypatch):
+    # The whole path, not just the flag: the stream cannot be opened through
+    # the gateway, so the turn is re-opened on Azure under the deployment name.
+    from web.backend import pipeline as pl
+
+    monkeypatch.setattr(pl, "_PROVIDER", "litellm")
+    monkeypatch.setattr(pl, "_MODEL", "qwen4-35b-a3b")
+    monkeypatch.setenv("AGENT_PROVIDER", "litellm")  # so no saved LM Studio choice applies
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://litellm:4001/v1")
+    calls: list = []
+    down = _status_error(openai.InternalServerError, 500, UPSTREAM_DOWN)
+    monkeypatch.setattr(openai, "AsyncOpenAI", _async_client(_raise(down), calls, "local"))
+    monkeypatch.setattr(
+        openai, "AsyncAzureOpenAI", _async_client(lambda k: _Stream(["From Azure."]), calls, "azure"),
+    )
+    events: list = []
+
+    async def emit(ev):
+        events.append(ev)
+
+    out = asyncio.run(pl.run_agent_streaming("s", [], [{"role": "user", "content": "hi"}], {}, emit))
+
+    assert out == "From Azure."
+    assert _attempts(calls) == ["local", "azure"]
+    assert next(k for label, k in calls if label == "local")["model"] == "qwen4-35b-a3b"
+    assert next(k for label, k in calls if label == "azure")["model"] == "gpt-4o"
 
 
 # ── CLI runner (agent/run.py) ─────────────────────────────────────────────
@@ -374,6 +472,22 @@ def test_cli_agent_fails_over(azure_env, monkeypatch):
     monkeypatch.setattr(run, "_PROVIDER", "ollama")
     calls: list = []
     monkeypatch.setattr(openai, "OpenAI", _sync_client(_raise(load_failed_400()), calls, "local"))
+    monkeypatch.setattr(openai, "AzureOpenAI", _sync_client(lambda k: _Resp("Done."), calls, "azure"))
+
+    out = run.run_agent("sys", [], [{"role": "user", "content": "hi"}], {})
+
+    assert out == "Done."
+    assert next(k for label, k in calls if label == "azure")["model"] == "gpt-4o"
+
+
+def test_cli_agent_fails_over_on_litellm(azure_env, monkeypatch):
+    from agent import run
+
+    monkeypatch.setattr(run, "_PROVIDER", "litellm")
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://litellm:4001/v1")
+    calls: list = []
+    down = _status_error(openai.InternalServerError, 500, UPSTREAM_DOWN)
+    monkeypatch.setattr(openai, "OpenAI", _sync_client(_raise(down), calls, "local"))
     monkeypatch.setattr(openai, "AzureOpenAI", _sync_client(lambda k: _Resp("Done."), calls, "azure"))
 
     out = run.run_agent("sys", [], [{"role": "user", "content": "hi"}], {})

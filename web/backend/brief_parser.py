@@ -356,9 +356,10 @@ def _parse_openai_compatible(brief: str, provider: str) -> ParsedBrief:
             )
             return resp
 
-    if provider in llm_failover.LOCAL_PROVIDERS and llm_failover.configured():
+    if provider in llm_failover.FAILOVER_PROVIDERS and llm_failover.configured():
         # The 2026-09-24 demo: two briefs parsed to all-null while LM
-        # Studio answered 400 "Failed to load model" between swaps.
+        # Studio answered 400 "Failed to load model" between swaps. Since
+        # 2026-12-13 also LiteLLM, whose qwen4 upstream stops for ACE.
         resp = llm_failover.call(
             "brief_parser",
             lambda: _create(client, model),

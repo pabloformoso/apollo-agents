@@ -2270,6 +2270,13 @@ def _llm_paragraph(system: str, user: str, provider: str) -> str:
 
     from agent import llm_failover  # noqa: PLC0415
 
+    # LOCAL_PROVIDERS, deliberately NOT FAILOVER_PROVIDERS. For LM Studio
+    # the ACE gate (_llm_read_blocked_by_ace) has already kept this call
+    # away while ACE holds the GPU, so an outage here is a real one. For
+    # jarvis's LiteLLM the commonest outage IS ACE: qwen4 is stopped so ACE
+    # can run, which is exactly when takes get scored — failing over would
+    # be a paid Azure call per Score click, the trade the gate refused.
+    # The read is advisory; ``critique: null`` is the right answer then.
     if provider in llm_failover.LOCAL_PROVIDERS and llm_failover.configured():
         # Failover, not a retry: a DOWN local model (it fails fast — a 400
         # "Failed to load model" or a refused connection) is replaced by
