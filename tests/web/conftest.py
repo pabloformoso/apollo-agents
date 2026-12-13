@@ -48,6 +48,22 @@ def no_host_controller(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_inherited_provider(monkeypatch):
+    """Tests run as CI does: no ``AGENT_PROVIDER``. A test that needs one sets it.
+
+    Same leak as ``no_host_controller``: the main checkout's ``.env`` reaches
+    a worktree's ``os.environ`` through ``load_dotenv``. Prod's has said
+    ``AGENT_PROVIDER=litellm`` since 2026-12-13, which makes the main LLM
+    unmanaged (``main_llm.managed()`` is LM Studio only), so the main-LLM
+    and Mind tests that only set ``OLLAMA_BASE_URL`` — and rely on
+    ``provider()`` defaulting to ``ollama`` — failed locally and nowhere else.
+    Process-level imports (``pipeline._PROVIDER``) are fixed at import and
+    unaffected; tests that care patch them directly.
+    """
+    monkeypatch.delenv("AGENT_PROVIDER", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def isolated_take_store(tmp_path, monkeypatch):
     """Every done-poll copies its takes into the take store; never the repo's.
 

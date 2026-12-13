@@ -1,4 +1,4 @@
-"""Failover from the local LLM (gemma on LM Studio) to Azure OpenAI.
+"""Failover from the main LLM (LM Studio, or jarvis's own LiteLLM) to Azure OpenAI.
 
 Why
 ---
@@ -9,6 +9,14 @@ not answer at all — while ``/v1/models`` still lists the model. On the
 2026-09-24 demo that left the brief parser returning all-null twice in a
 minute (11:25/11:26 UTC) after a few model swaps. The OpenAI SDK retries
 connection errors and 5xx, but never a 400, so nothing recovered.
+
+LiteLLM joined on 2026-12-13, when the main LLM moved to ``qwen4-35b-a3b``
+behind jarvis's own gateway (``litellm-sf``). That gateway is no longer
+"someone else's service": its upstream is a llama-server on this box's
+GPU that is STOPPED whenever ACE needs the card, and the gateway carries
+no fallbacks on purpose ("one name, one backend, no aliases" — a request
+for a model is answered by that model or fails). So the fallback lives
+here, where the caller already knows how to pay for it and say so.
 
 What
 ----
@@ -51,8 +59,16 @@ from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
 
-#: Providers whose calls go to the local OpenAI-compatible endpoint.
+#: Providers whose calls go to the local OpenAI-compatible endpoint (LM
+#: Studio on the GPU shared with ACE). This is a statement about the GPU,
+#: not about failover: the critique's ACE gate keys on it, because a
+#: request to LM Studio can JIT-load a model beside ACE.
 LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio"})
+
+#: Providers whose calls fail over to Azure on an outage. Wider than
+#: LOCAL_PROVIDERS: a LiteLLM request cannot JIT-load anything (its
+#: upstream is a fixed server), but it goes down with that server.
+FAILOVER_PROVIDERS = LOCAL_PROVIDERS | {"litellm"}
 
 DEFAULT_COOLDOWN_SEC = 120.0
 
@@ -117,9 +133,14 @@ def is_local_outage(exc: BaseException) -> bool:
     """True if ``exc`` means the local LLM is unavailable, not the request bad.
 
     Outage: cannot connect / timed out, any 5xx, 404 (unknown model or
-    route), 429, and a 400/422 whose message says the model will not load.
-    Everything else — a malformed request, a schema the model rejected —
-    propagates as before.
+    route), 408, 429, and a 400/422 whose message says the model will not
+    load. Everything else — a malformed request, a schema the model
+    rejected — propagates as before.
+
+    408 is for LiteLLM: as of 1.97 it maps an upstream it cannot reach to
+    500, an upstream timeout to 408 (``litellm.Timeout``) and a rate limit
+    to 429. Its "No deployments available" cooldown error carries no status
+    of its own and leaves the proxy as a 5xx.
     """
     try:
         import openai  # noqa: PLC0415
@@ -130,7 +151,7 @@ def is_local_outage(exc: BaseException) -> bool:
         return True
     if isinstance(exc, openai.APIStatusError):
         status = getattr(exc, "status_code", 0) or 0
-        if status >= 500 or status in (404, 429):
+        if status >= 500 or status in (404, 408, 429):
             return True
         if status in (400, 422):
             text = str(exc).lower()
@@ -229,8 +250,8 @@ def async_azure_client(timeout: Any = None):
 def call(where: str, local: Callable[[], T], azure: Callable[[], T]) -> T:
     """Run ``local``; on an outage (or while tripped) run ``azure`` instead.
 
-    Callers pass this only for calls bound for the LOCAL endpoint and only
-    when ``configured()``; ``azure`` must build its own request with
+    Callers pass this only for calls bound for a FAILOVER_PROVIDERS endpoint
+    and only when ``configured()``; ``azure`` must build its own request with
     ``deployment()`` as the model.
     """
     if local_down():

@@ -637,8 +637,8 @@ async def _run_openai_streaming(
     When base_url is set, uses AsyncOpenAI (Ollama, LM Studio, or a
     LiteLLM proxy). Otherwise constructs an AsyncAzureOpenAI client.
 
-    ``failover`` (the local LM Studio path only): a turn whose stream
-    cannot be OPENED because the local model is down is re-opened on the
+    ``failover`` (LM Studio or jarvis's LiteLLM): a turn whose stream
+    cannot be OPENED because the main model is down is re-opened on the
     Azure deployment, and the rest of this run stays there — switching
     models mid-conversation back and forth would only add latency. A
     stream that breaks after it started is not retried: its words are
@@ -839,9 +839,11 @@ async def run_agent_streaming(
         return await _run_openai_streaming(
             system, tool_fns, messages, ctx, emit, max_turns,
             base_url=base, api_key=key,
-            # Only the local LM Studio path fails over to Azure; the LiteLLM
-            # proxy is someone else's service with its own availability.
-            failover=_PROVIDER == "ollama",
+            # LM Studio and jarvis's LiteLLM both fail over to Azure: the
+            # gateway's upstream (qwen4 on the shared GPU) is stopped
+            # whenever ACE needs the card, and the gateway itself carries no
+            # fallbacks by design. See agent/llm_failover.py.
+            failover=_PROVIDER in llm_failover.FAILOVER_PROVIDERS,
         )
     return await _run_openai_streaming(system, tool_fns, messages, ctx, emit, max_turns)
 

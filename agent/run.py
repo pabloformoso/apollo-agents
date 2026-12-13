@@ -485,9 +485,9 @@ def _run_agent_ollama(system_prompt, tool_fns, tool_index, messages, context_var
     from openai import OpenAI
     from agent import llm_failover
     base_url, api_key = _openai_compat_config()
-    # Local LM Studio only (not the LiteLLM proxy): a down model fails over
-    # to the Azure deployment — see agent/llm_failover.py.
-    use_failover = _PROVIDER == "ollama" and llm_failover.configured()
+    # LM Studio or jarvis's LiteLLM: a down model fails over to the Azure
+    # deployment — see agent/llm_failover.py.
+    use_failover = _PROVIDER in llm_failover.FAILOVER_PROVIDERS and llm_failover.configured()
     if use_failover:
         client = OpenAI(base_url=base_url, api_key=api_key, timeout=llm_failover.local_timeout())
     else:
