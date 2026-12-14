@@ -43,6 +43,8 @@ from agent.track_identity import (
     shares_piece,
 )
 from agent.phase_lock import (
+    DEFAULT_TEMPO_RAMP_SEC,
+    GRIDWARP_BPM_MATCH_THRESHOLD,
     GRIDWARP_MAX_CV,
     XFADE_EDGE_GUARD_SAMPLES,
     LiveTransitionPlan,
@@ -54,9 +56,11 @@ from agent.phase_lock import (
 from agent.transition_styles import (
     TransitionProfile,
     TransitionStyle,
+    TEMPO_GAP_CROSSFADE_SEC,
     TransitionStyleChoice,
     profile_for_genre,
     serialise_choice,
+    tempo_gap_exceeds,
 )
 
 # W4 (beatmatch feedback loop) — apply learned per-profile offsets to live
@@ -2493,10 +2497,15 @@ class LiveEngineBrowser:
             # the payload is empty for tracks without a v2 beatgrid, while
             # ``incoming_rate`` is the static rate the browser applies
             # either way (it is the ``static_rate`` in the beatmatch line).
+            # A drift transition ships no rate at all: the deck plays at
+            # native speed, so that is the expectation.
             plan = self._transition_plan
-            self._planned_incoming_rate = (
-                float(plan.incoming_rate) if plan is not None else None
-            )
+            if drift:
+                self._planned_incoming_rate = 1.0
+            else:
+                self._planned_incoming_rate = (
+                    float(plan.incoming_rate) if plan is not None else None
+                )
             self._last_pos_change_mono = None
             self._last_pos_change_pos = None
         # Rebuild for the (to_track → after_to_track) pair so the next
@@ -2624,19 +2633,55 @@ class LiveEngineBrowser:
         Non-drift transitions return ``(False, self.crossfade_sec)`` so the
         legacy path stays bit-for-bit unchanged.
         """
+        drift, cf_sec, _ = self._transition_mode(current_track, next_track)
+        return drift, cf_sec
+
+    def _transition_mode(
+        self, current_track: dict | None, next_track: dict | None
+    ) -> tuple[bool, float, str | None]:
+        """``(is_drift, crossfade_sec, drift_reason)`` for a transition.
+
+        Two reasons to drift, read from the genres' ``mixing`` entries
+        (``agent/genres.py``):
+
+        - ``"genre"`` — either endpoint is a drift genre (beatless).
+        - ``"tempo_gap"`` (2026-12-14) — both are beatmatch genres but the
+          tempo match would need more stretch than the stricter genre's
+          ``max_stretch``. Until then the engine stretched anything up to
+          1.5x, clamping beyond it; 79 -> 130 BPM played the incoming track
+          at 0.667x — a fifth down — for its whole length. A native-speed
+          blend over ``TEMPO_GAP_CROSSFADE_SEC`` replaces it.
+        """
         triggers: list[TransitionProfile] = []
+        genres_involved: list[str | None] = []
         for track in (current_track, next_track):
             if not track:
                 continue
-            profile = profile_for_genre(track.get("genre_folder") or track.get("genre"))
+            genre = track.get("genre_folder") or track.get("genre")
+            genres_involved.append(genre)
+            profile = profile_for_genre(genre)
             if not profile.dj_mix:
                 triggers.append(profile)
-        if not triggers:
-            return (False, float(self.crossfade_sec))
-        override = next(
-            (p.crossfade_sec for p in triggers if p.crossfade_sec is not None), None
-        )
-        return (True, float(override) if override is not None else float(self.crossfade_sec))
+        if triggers:
+            override = next(
+                (p.crossfade_sec for p in triggers if p.crossfade_sec is not None), None
+            )
+            cf = float(override) if override is not None else float(self.crossfade_sec)
+            return (True, cf, "genre")
+        if current_track and next_track:
+            out_bpm = float(current_track.get("bpm") or 0) or None
+            in_bpm = float(next_track.get("bpm") or 0) or None
+            if (
+                out_bpm and in_bpm
+                and abs(out_bpm - in_bpm) > GRIDWARP_BPM_MATCH_THRESHOLD
+                and tempo_gap_exceeds(out_bpm, in_bpm, genres_involved) is not None
+            ):
+                return (
+                    True,
+                    min(float(TEMPO_GAP_CROSSFADE_SEC), float(self.crossfade_sec)),
+                    "tempo_gap",
+                )
+        return (False, float(self.crossfade_sec), None)
 
     def _rebuild_transition_plan(self) -> None:
         """Recompute ``self._transition_plan`` for (current → next).
@@ -2692,6 +2737,10 @@ class LiveEngineBrowser:
             outgoing_bpm=float(current_track.get("bpm") or 0) or None,
             incoming_bpm=float(next_track.get("bpm") or 0) or None,
             learned_offset_ms=_learned_offset_ms,
+            # 2026-12-14 — bring the incoming deck back to native speed after
+            # the blend. The browser deck's rate does not keep pitch, and
+            # without a release it held the blend's rate for the whole track.
+            release_sec=DEFAULT_TEMPO_RAMP_SEC,
             # v3.6 — inherit the tighter GRIDWARP_BPM_MATCH_THRESHOLD default
             # so sub-5-BPM deep-house pairs get a real crossfade tempo-match
             # (the browser deck applies the resulting incoming_rate) instead
@@ -2751,9 +2800,11 @@ class LiveEngineBrowser:
         in_cv = _bar_cv(in_db)
         cur_name = (current_track.get("display_name") or "?")[:32]
         nxt_name = (next_track.get("display_name") or "?")[:32]
+        drift, _, drift_reason = self._transition_mode(current_track, next_track)
+        mix = f"drift({drift_reason})" if drift else "beatmatch"
         print(
             f"[beatmatch] {current_idx}->{next_idx} "
-            f"mode={sched.mode} tier={plan.phrase_tier} "
+            f"mix={mix} mode={sched.mode} tier={plan.phrase_tier} "
             f"bpm={current_track.get('bpm')}->{next_track.get('bpm')} "
             f"static_rate={plan.incoming_rate:.4f} "
             f"out_cv={out_cv} in_cv={in_cv} "
@@ -2848,11 +2899,17 @@ class LiveEngineBrowser:
         # BEFORE the fallback check so drift is still signalled even when the
         # (hallucinated) beatgrid would otherwise yield a fallback/plan tier.
         current_track, next_track = self._plan_endpoints()
-        drift, _ = self._drift_transition_profile(current_track, next_track)
+        drift, _, drift_reason = self._transition_mode(current_track, next_track)
         if drift:
-            return serialise_choice(
+            payload = serialise_choice(
                 TransitionStyleChoice(style=TransitionStyle.DRIFT)
             )
+            # A drift the genre did not ask for says so — read by the DJ's
+            # MIX line, ignored by the deck. A beatless genre's drift keeps
+            # the marker-only payload it has always had.
+            if drift_reason != "genre":
+                payload["drift_reason"] = drift_reason
+            return payload
         plan = self._transition_plan
         if plan is None or plan.phrase_tier == "fallback":
             return {}
@@ -2881,8 +2938,10 @@ class LiveEngineBrowser:
         # these as AudioBufferSourceNode.playbackRate automation against
         # the same `when` clock as the source start, so every incoming
         # downbeat lands on an outgoing downbeat for the whole overlap.
+        # ``static_release`` (2026-12-14) is the static rate plus its glide
+        # back to native speed; the deck runs it through the same automation.
         sched = plan.beat_rate_schedule
-        if sched.mode == "grid_warp" and sched.segments:
+        if sched.mode in ("grid_warp", "static_release") and sched.segments:
             payload["beat_rate_schedule"] = [
                 {"at_sec": seg.at_sec, "rate": seg.rate, "ramp": seg.ramp}
                 for seg in sched.segments

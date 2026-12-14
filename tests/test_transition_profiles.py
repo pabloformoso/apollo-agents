@@ -80,7 +80,7 @@ def _aural(track_id: str, **kwargs) -> dict:
 
 
 def _lofi(track_id: str, **kwargs) -> dict:
-    return _v2_track(track_id, genre_folder="lofi - ambient", **kwargs)
+    return _v2_track(track_id, genre_folder="lofi", **kwargs)
 
 
 class _Recorder:
@@ -195,7 +195,7 @@ class TestEngineDriftResolution:
     def test_falls_back_to_genre_when_no_genre_folder(self):
         engine = LiveEngineBrowser(crossfade_sec=12)
         cur = {"id": "a", "duration_sec": 60.0, "genre": "aural"}
-        nxt = {"id": "b", "duration_sec": 60.0, "genre": "lofi - ambient"}
+        nxt = {"id": "b", "duration_sec": 60.0, "genre": "lofi"}
         drift, cf = engine._drift_transition_profile(cur, nxt)
         assert drift is True and cf == 24.0
 

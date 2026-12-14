@@ -323,6 +323,7 @@ read-only VIEWS of the one definition, so they cannot drift.
    | `theme` | artwork falls back to `abstract` without a word |
    | `style_prompt` | ACE generates off-genre and the take cannot be promoted |
    | `neighbours` | an endless set cannot widen out of the genre |
+   | `mixing` | the engine uses the generic ±8 % beatmatch and the DJ gets generic craft (`tests/test_genre_mixing.py` requires it for shipped genres) |
 
    Make the BPM window exactly one octave wide (`hi == 2 * lo`) for slow or
    beatless material: librosa locks onto 2-4x the real pulse on drones and

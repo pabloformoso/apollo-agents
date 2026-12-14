@@ -557,6 +557,8 @@ class BeatRateSchedule:
         :data:`GRIDWARP_MAX_CV`) or too short to lock per bar; ``segments``
         is empty and the caller should fall back to the single static
         ``incoming_rate``.
+      - ``"static_release"`` — a static rate with the glide back to native
+        speed appended (:func:`with_native_release`); three segments.
     """
     mode: str
     segments: list[RateSegment] = field(default_factory=list)
@@ -790,6 +792,57 @@ def compute_beat_rate_schedule(
     return BeatRateSchedule(mode="grid_warp", segments=segments)
 
 
+def with_native_release(
+    schedule: BeatRateSchedule,
+    incoming_rate: float,
+    xfade_sec: float,
+    release_sec: float,
+) -> BeatRateSchedule:
+    """Make sure the incoming deck ends up back at native speed (rate 1.0).
+
+    A playback rate set for the blend is HELD by the deck until something
+    changes it, and until 2026-12-14 nothing did on the browser path: the
+    engine asked for no release (``ramp_sec=0``), so a grid-warp schedule
+    stopped on its last bar's rate and a static ``incoming_rate`` was never
+    revisited. The whole track then played at the blend's speed — and the
+    deck's ``playbackRate`` does not keep pitch. Measured on a soul jazz
+    set: 13 of 83 transitions held a rate more than 10 % off for the whole
+    track, 'Whispered Jasmine' at 0.667x (a fifth down) twice.
+
+    - ``grid_warp`` without a release: append the hold-then-glide tail
+      ``compute_beat_rate_schedule`` builds when given ``ramp_sec``.
+    - ``static`` with a rate other than 1.0: becomes ``static_release``, a
+      three-point schedule — the rate through the blend, then a linear
+      glide to 1.0 over ``release_sec``.
+    - anything else, or ``release_sec <= 0``, is returned unchanged.
+    """
+    if release_sec <= 0 or xfade_sec <= 0:
+        return schedule
+    if schedule.mode == "grid_warp" and schedule.segments:
+        if any(seg.ramp for seg in schedule.segments):
+            return schedule
+        last = schedule.segments[-1].rate
+        return BeatRateSchedule(
+            mode="grid_warp",
+            segments=[
+                *schedule.segments,
+                RateSegment(at_sec=round(xfade_sec, 6), rate=last, ramp=False),
+                RateSegment(at_sec=round(xfade_sec + release_sec, 6), rate=1.0, ramp=True),
+            ],
+        )
+    if schedule.mode == "static" and abs(incoming_rate - 1.0) > 1e-6:
+        rate = round(float(incoming_rate), 6)
+        return BeatRateSchedule(
+            mode="static_release",
+            segments=[
+                RateSegment(at_sec=0.0, rate=rate, ramp=False),
+                RateSegment(at_sec=round(xfade_sec, 6), rate=rate, ramp=False),
+                RateSegment(at_sec=round(xfade_sec + release_sec, 6), rate=1.0, ramp=True),
+            ],
+        )
+    return schedule
+
+
 @dataclass
 class LiveTransitionPlan:
     """Live-engine-facing summary of a phase-lock plan.
@@ -959,6 +1012,7 @@ def build_live_transition_plan(
     incoming_bpm: Optional[float] = None,
     bpm_match_threshold: float = GRIDWARP_BPM_MATCH_THRESHOLD,
     learned_offset_ms: float = 0.0,
+    release_sec: float = 0.0,
 ) -> LiveTransitionPlan:
     """Top-level convenience for the live engines.
 
@@ -976,6 +1030,12 @@ def build_live_transition_plan(
     engine already pre-stretches with pyrubberband so it ignores this
     field; passing the BPMs is still useful for diagnostics. Defaults to
     ``1.0`` (no rate change) when either BPM is missing.
+
+    ``release_sec > 0`` (the browser engine passes
+    ``DEFAULT_TEMPO_RAMP_SEC``) returns the incoming deck to native speed
+    over that many seconds after the blend — see
+    :func:`with_native_release`. The CLI engine leaves it at 0: it
+    pre-stretches with pyrubberband and keeps pitch.
     """
     outgoing_downbeats, _ = resolve_downbeats(outgoing_beatgrid, outgoing_duration_sec)
     incoming_downbeats, _ = resolve_downbeats(incoming_beatgrid, incoming_duration_sec)
@@ -1015,6 +1075,9 @@ def build_live_transition_plan(
         incoming_anchor_sec=plan.incoming_anchor_catalog_sec,
         xfade_sec=plan.xfade_catalog_sec,
         ramp_sec=plan.ramp_catalog_sec,
+    )
+    rate_schedule = with_native_release(
+        rate_schedule, incoming_rate, plan.xfade_catalog_sec, release_sec,
     )
     # W4 (beatmatch feedback loop) — shift the incoming start by the learned
     # per-profile offset. A POSITIVE learned offset means "the incoming

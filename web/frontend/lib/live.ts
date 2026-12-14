@@ -339,9 +339,13 @@ export interface PhaseLockPayload {
    * or one of the catalog entries lacks a usable BPM.
    *
    * Clamped to ``[1/1.5, 1.5]`` server-side so a corrupted catalog entry
-   * can't produce a runaway rate. We keep the same value past the
-   * crossfade window — the body of the incoming track stays at the
-   * outgoing's BPM for parity with the CLI engine (no ramp-back).
+   * can't produce a runaway rate. Since 2026-12-14 the backend never
+   * leaves this value riding the whole track: any rate other than 1.0
+   * also arrives as a ``beat_rate_schedule`` (mode ``static_release``)
+   * that glides back to native speed after the blend — this deck's
+   * playbackRate does not keep pitch, so a held 0.667 was a fifth down
+   * for an entire song. Past a genre's ``max_stretch`` the transition is
+   * sent as ``drift`` instead and no rate is applied at all.
    */
   incoming_rate?: number;
   /**
@@ -360,8 +364,9 @@ export interface PhaseLockPayload {
    * Each entry's ``at_sec`` is seconds after the shared ``when`` clock;
    * ``ramp`` selects setValueAtTime (stepped per-bar lock) vs
    * linearRampToValueAtTime (the release glide back to native rate).
-   * Present ONLY for tight grids; absent for loose-grid genres
-   * (jazz/soul/lofi), where the frontend keeps using ``incoming_rate``.
+   * Present for tight grids (per-bar lock + release) and, since
+   * 2026-12-14, for any static rate other than 1.0 (rate through the
+   * blend + release). Absent only when the static rate is 1.0.
    */
   beat_rate_schedule?: { at_sec: number; rate: number; ramp: boolean }[];
   /**

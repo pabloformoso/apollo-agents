@@ -142,6 +142,25 @@
   was built, so whether that set had a viewer is unknown — the rule is
   safe either way.
 
+- **How a genre is MIXED lives in its `mixing` entry (`agent/genres.py`,
+  2026-12-14)** and feeds two readers: the browser engine (`sync`
+  beatmatch/drift, `max_stretch`) and the live DJ's system prompt
+  (`genres.mixing_guide`, rendered FROM those numbers). Never write a
+  limit into the prompt by hand — it will drift from what the engine does.
+  `transition_styles.GENRE_TRANSITION_PROFILES` is now a view of it. Three
+  rules came out of a soul jazz set where 'Whispered Jasmine' played at
+  0.667x — a fifth down, the deck's `playbackRate` does not keep pitch —
+  for its whole length: (1) the browser plan passes
+  `release_sec=DEFAULT_TEMPO_RAMP_SEC`, so the incoming deck glides back
+  to 1.0 after the blend in grid-warp AND static (`static_release`) mode —
+  before, nothing ever released it; (2) a jump past the stricter genre's
+  `max_stretch` becomes a short native-speed drift (`drift_reason:
+  "tempo_gap"`, `TEMPO_GAP_CROSSFADE_SEC`) instead of a clamped stretch;
+  (3) `APPROACHING_CF` carries a `MIX:` line telling the DJ the rate and
+  pitch it will apply, or that tempo was not matched. The CLI engine keeps
+  its pyrubberband pre-stretch and none of this. The pickers do not weigh
+  `max_bpm_step` yet — that is the follow-up.
+
 ## Known issues / gotchas
 
 - Local LLM (gemma via LM Studio) **hallucinates track ids** shaped

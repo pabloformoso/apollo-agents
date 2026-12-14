@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, Sequence
 
+from agent import genres
+
 
 class TransitionStyle(str, Enum):
     """Named crossfade moves. String-valued so JSON serialisation is trivial."""
@@ -77,25 +79,62 @@ class TransitionProfile:
 # returns the SAME object for every unknown genre (identity-comparable in tests).
 _DEFAULT_TRANSITION_PROFILE = TransitionProfile(dj_mix=True, crossfade_sec=None)
 
-# Keyed by lowercased ``genre_folder`` (falling back to ``genre``). Extend
-# code-side as new beatless collections land — there is deliberately no UI
-# for editing these yet (see the change proposal's non-goals).
-GENRE_TRANSITION_PROFILES: dict[str, TransitionProfile] = {
-    "aural": TransitionProfile(dj_mix=False, crossfade_sec=24.0),
-}
+# Derived from ``agent/genres.py`` (``mixing.sync == "drift"``), so a genre's
+# transition profile lives in its one definition. Until 2026-12-14 this was a
+# literal holding only ``aural``: healing, lofi-ambient and chillout — just as
+# beatless — were tempo-matched on hallucinated BPMs ('Silver Bloom' entered
+# at 0.815x, pitch and all). Read-only and resolved on access, like the
+# other genre views.
+def _drift_profiles() -> dict[str, TransitionProfile]:
+    return {
+        g: TransitionProfile(dj_mix=False, crossfade_sec=m.get("crossfade_sec"))
+        for g, m in genres.mixing().items()
+        if m.get("sync") == "drift"
+    }
+
+
+GENRE_TRANSITION_PROFILES = genres._LiveMapping(_drift_profiles, "GENRE_TRANSITION_PROFILES")
+
+# Blend length when a BEATMATCH genre's tempo gap is too wide to match
+# (``max_stretch``): the two grooves run at their own speeds, so the overlap
+# is kept short — long enough to hand over, short enough not to rub.
+TEMPO_GAP_CROSSFADE_SEC: float = 8.0
 
 
 def profile_for_genre(genre: Optional[str]) -> TransitionProfile:
     """Return the transition profile for a genre string.
 
-    Case-insensitive match against ``GENRE_TRANSITION_PROFILES`` keys.
-    Unknown or ``None`` genres get the default profile (``dj_mix=True``,
-    ``crossfade_sec=None``) — the pre-v3.7 behaviour, so every existing
-    beatmatched genre is untouched.
+    Case-insensitive. Beatmatched genres and unknown / ``None`` genres get
+    the default profile (``dj_mix=True``, ``crossfade_sec=None``), the same
+    object every time.
     """
     if not genre:
         return _DEFAULT_TRANSITION_PROFILE
-    return GENRE_TRANSITION_PROFILES.get(genre.strip().lower(), _DEFAULT_TRANSITION_PROFILE)
+    return _drift_profiles().get(genre.strip().lower(), _DEFAULT_TRANSITION_PROFILE)
+
+
+def tempo_gap_exceeds(
+    outgoing_bpm: Optional[float],
+    incoming_bpm: Optional[float],
+    genres_involved: Sequence[Optional[str]],
+) -> Optional[float]:
+    """The stretch a transition would need, if it is past what its genres allow.
+
+    The limit is the STRICTEST ``max_stretch`` of the genres involved (an
+    unknown genre counts as ``genres.DEFAULT_MIXING``). Returns the needed
+    stretch as a fraction (``0.63`` for 79->130 BPM) when it is over the
+    limit, else ``None`` — including when either BPM is missing, because no
+    tempo match happens then anyway.
+    """
+    if not outgoing_bpm or not incoming_bpm or outgoing_bpm <= 0 or incoming_bpm <= 0:
+        return None
+    needed = abs(outgoing_bpm / incoming_bpm - 1.0)
+    limits = [
+        float(genres.mixing_for(g).get("max_stretch") or 0.0)
+        for g in genres_involved
+        if g
+    ] or [float(genres.DEFAULT_MIXING["max_stretch"])]
+    return needed if needed > min(limits) else None
 
 
 # --- Bass-swap defaults ----------------------------------------------------

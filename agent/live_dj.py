@@ -30,7 +30,9 @@ import time
 from queue import Empty, Queue
 from typing import Any, Awaitable, Callable
 
-from agent import tracing
+import math
+
+from agent import genres, tracing
 from agent.live_engine import (
     APPROACHING_CF,
     CROSSFADE_FINISHED,
@@ -256,6 +258,38 @@ from agent.tools import (  # noqa: E402  PLC0415 — module-level intent
     pick_next_track,
 )
 
+def _mixing_block(genre: str | None) -> str:
+    """The genre's mixing craft, appended to the DJ's system prompt.
+
+    Rendered by ``genres.mixing_guide`` from the same numbers the engine
+    enforces, so the model is told the limits it will actually meet. Until
+    2026-12-14 the prompt said nothing about mixing at all: qwen4 chose a
+    79 -> 130 BPM step on a soul jazz set, the engine stretched it to a
+    fifth down, and the model told the room "the lift landed clean".
+    """
+    label = (genre or "").strip() or "this set"
+    return (
+        f"\n\nMIXING CRAFT ({label}):\n"
+        f"- {genres.mixing_guide(genre)}\n"
+        "- Every APPROACHING_CF may carry a 'MIX:' line saying what the "
+        "engine will actually do with the tempo. Narrate from it: never "
+        "call a transition clean or locked when the MIX line says the "
+        "tempo was not matched."
+    )
+
+
+def _set_genre(context_variables: dict, playlist: list[dict]) -> str | None:
+    """The set's genre: the confirmed one, else the opener's folder."""
+    genre = (context_variables.get("genre") or "").strip()
+    if genre:
+        return genre
+    for t in playlist or []:
+        g = (t.get("genre_folder") or t.get("genre") or "").strip()
+        if g:
+            return g
+    return None
+
+
 _LIVE_TOOLS = [
     get_live_state,
     crossfade_now,
@@ -416,6 +450,10 @@ async def run_live_session_async(
 
     context_variables["_engine"] = engine
 
+    # The browser engine's limits only: the CLI loop pre-stretches whole
+    # tracks with pyrubberband and keeps pitch, so the guide would mislead it.
+    system_prompt = _LIVE_DJ_SYSTEM + _mixing_block(_set_genre(context_variables, playlist))
+
     messages: list[dict] = [
         {
             "role": "user",
@@ -503,7 +541,7 @@ async def run_live_session_async(
             ) as turn_span:
                 try:
                     response = await run_agent_streaming(
-                        _LIVE_DJ_SYSTEM,
+                        system_prompt,
                         _LIVE_TOOLS,
                         messages,
                         context_variables,
@@ -636,7 +674,11 @@ def _format_event(ev: dict) -> str:
         pl = ev.get("phase_lock") or {}
         style = pl.get("transition_style")
         style_hint = ""
-        if style and style != "smooth_blend":
+        mix_hint = _mix_line(pl, tr, nx)
+        # Drift is announced by the MIX line (tempo gap) or is simply how a
+        # beatless genre always mixes — naming it as a "move" every time
+        # would be noise.
+        if style and style not in ("smooth_blend", "drift"):
             extras = []
             if style == "bass_swap":
                 bs = pl.get("bass_swap") or {}
@@ -654,6 +696,7 @@ def _format_event(ev: dict) -> str:
             f"({tr.get('bpm','?')}→{nx.get('bpm','?')} BPM, "
             f"{tr.get('camelot_key','?')}→{nx.get('camelot_key','?')})"
             + (("\n" + style_hint) if style_hint else "")
+            + (("\n" + mix_hint) if mix_hint else "")
         )
     if t == CROSSFADE_TRIGGERED:
         fr = ev.get("from_track") or {}
@@ -697,6 +740,38 @@ def _format_event(ev: dict) -> str:
             lines.append(f"    > {r.get('text','')}")
         return "\n".join(lines)
     return f"  {t}: {ev}"
+
+
+def _mix_line(pl: dict, tr: dict, nx: dict) -> str:
+    """What the engine will do with the tempo, in one line for the DJ.
+
+    Empty when there is nothing worth saying: no plan, a beatless drift
+    (every transition of the genre), or a match at native speed.
+    """
+    if not pl:
+        return ""
+    if pl.get("transition_style") == "drift":
+        if pl.get("drift_reason") != "tempo_gap":
+            return ""
+        return (
+            f"  → MIX: tempo NOT matched — {tr.get('bpm','?')}→{nx.get('bpm','?')} BPM "
+            "is too far apart for this genre; short native-speed blend, the "
+            "grooves will not lock. Do not call it clean."
+        )
+    sched = pl.get("beat_rate_schedule") or []
+    rate = sched[0].get("rate") if sched else pl.get("incoming_rate")
+    try:
+        rate = float(rate)
+    except (TypeError, ValueError):
+        return ""
+    if rate <= 0 or abs(rate - 1.0) < 0.005:
+        return ""
+    semis = 12 * math.log2(rate)
+    return (
+        f"  → MIX: beatmatched — incoming deck at {rate:.3f}x "
+        f"({(rate - 1) * 100:+.1f}% speed, {semis:+.1f} semitones) through the "
+        "blend, then back to its native speed."
+    )
 
 
 def _playlist_summary(playlist: list[dict]) -> str:

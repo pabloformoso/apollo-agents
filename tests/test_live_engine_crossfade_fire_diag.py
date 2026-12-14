@@ -38,8 +38,8 @@ def _track(track_id: str, *, duration_sec: float = 240.0, bpm: float = 120.0) ->
         "bpm": bpm,
         "camelot_key": "8A",
         "duration_sec": duration_sec,
-        "genre_folder": "lofi - ambient",
-        "genre": "lofi - ambient",
+        "genre_folder": "lofi",
+        "genre": "lofi",
         "hot_cues": [],
     }
 

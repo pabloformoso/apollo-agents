@@ -38,6 +38,106 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Callable
 
+# ---------------------------------------------------------------------------
+# Mixing craft — how a genre is mixed, for the engine AND the DJ
+# ---------------------------------------------------------------------------
+#
+# One entry feeds two readers, which is the point: the live engine enforces
+# the numbers, and the live DJ's prompt carries the ``guide`` rendered FROM
+# the same numbers, so what the model is told and what the engine does
+# cannot disagree.
+#
+# ``sync``: ``"beatmatch"`` tempo-matches the incoming deck through the blend
+# and returns it to native speed afterwards; ``"drift"`` never touches tempo
+# (one long native-speed blend — the beatless genres, whose BPMs are
+# detection artefacts).
+#
+# ``max_stretch``: the largest speed change the engine will apply, as a
+# fraction. Past it the transition degrades to a native-speed blend instead.
+# The browser deck changes speed with ``playbackRate``, which does NOT keep
+# pitch: 6 % is a semitone, and 1/1.5 (the old hard limit) is a fifth — that
+# is what 'Whispered Jasmine' sounded like for its whole length (2026-12-13).
+#
+# ``max_bpm_step``: how far apart consecutive tracks should sit. Advice to the
+# DJ today; the pickers will weigh it later.
+#
+# ``crossfade_sec``: the blend length for a drift genre (``None`` = engine
+# default).
+
+_GUIDE_BEATLESS = (
+    "Beatless material: there is no pulse to match, so the engine never "
+    "changes tempo here. Every transition is a long native-speed blend "
+    "(drift). BPM numbers in this genre are detection artefacts: ignore "
+    "them when choosing. Choose the next track by mood, key (same or "
+    "adjacent Camelot) and density, and never jump energy; a calm set "
+    "should feel like one continuous breath."
+)
+
+_GUIDE_SWUNG = (
+    "Live-played, swung grooves. The engine tempo-matches the incoming "
+    "track only within +/-{max_stretch_pct}% and brings it back to its "
+    "native speed {release_sec} s after the blend; past that it blends at "
+    "native speed without matching, and the two grooves will rub. Speed "
+    "changes also shift pitch (about one semitone per 6%). Keep consecutive "
+    "tracks within ~{max_bpm_step} BPM. To move tempo further, walk there "
+    "in steps over several tracks or use a bridge track. Lift energy with "
+    "key, instrumentation and density, never with a 30-50 BPM jump."
+)
+
+_GUIDE_FOUR_ON_FLOOR = (
+    "Four-on-the-floor dance music. The engine locks the incoming track "
+    "bar by bar within +/-{max_stretch_pct}% and brings it back to its "
+    "native speed {release_sec} s after the blend; past that it cannot "
+    "beatmatch and the transition becomes a native-speed blend with "
+    "clashing kicks. Keep consecutive tracks within ~{max_bpm_step} BPM "
+    "(1-2 BPM is ideal) and move tempo gradually across tracks. Prefer the "
+    "same or an adjacent Camelot key. Energy changes come from track "
+    "choice and the drop, not from tempo jumps."
+)
+
+_GUIDE_GENERIC = (
+    "The engine tempo-matches within +/-{max_stretch_pct}% and returns to "
+    "native speed {release_sec} s after the blend; past that it blends "
+    "without matching. Keep consecutive tracks within ~{max_bpm_step} BPM "
+    "and move tempo gradually."
+)
+
+_MIX_BEATLESS: dict[str, Any] = {
+    "sync": "drift",
+    "max_stretch": 0.0,
+    "max_bpm_step": None,
+    "crossfade_sec": 24.0,
+    "guide": _GUIDE_BEATLESS,
+}
+_MIX_SWUNG: dict[str, Any] = {
+    "sync": "beatmatch",
+    "max_stretch": 0.08,
+    "max_bpm_step": 10,
+    "crossfade_sec": None,
+    "guide": _GUIDE_SWUNG,
+}
+_MIX_FOUR_ON_FLOOR: dict[str, Any] = {
+    "sync": "beatmatch",
+    "max_stretch": 0.06,
+    "max_bpm_step": 6,
+    "crossfade_sec": None,
+    "guide": _GUIDE_FOUR_ON_FLOOR,
+}
+
+#: What a genre WITHOUT a ``mixing`` entry gets — an installation-added genre
+#: today, since the catalog UI cannot set one yet. Conservative on purpose: a
+#: beatmatch with the swung window, never the old +/-50 %.
+DEFAULT_MIXING: dict[str, Any] = {
+    "sync": "beatmatch",
+    "max_stretch": 0.08,
+    "max_bpm_step": 10,
+    "crossfade_sec": None,
+    "guide": _GUIDE_GENERIC,
+}
+
+MIXING_SYNC_MODES = frozenset({"beatmatch", "drift"})
+
+
 #: Shipped genres. Each entry is complete by construction — the test suite
 #: refuses a partial one, because a partial genre is exactly the silent
 #: failure this module exists to prevent.
@@ -81,6 +181,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'mysterious'
         ),
         "neighbours": frozenset(['chillout', 'healing', 'lofi - ambient']),
+        "mixing": _MIX_BEATLESS,
     },
     "chillout": {
         "bpm": (60, 120),
@@ -99,6 +200,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'bass, airy and melodic'
         ),
         "neighbours": frozenset(['aural', 'cocktail house', 'healing', 'lofi - ambient', 'soul jazz']),
+        "mixing": _MIX_BEATLESS,
     },
     "cocktail house": {
         "bpm": (102, 126),
@@ -118,6 +220,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'unhurried'
         ),
         "neighbours": frozenset(['chillout', 'deep house', 'soul jazz']),
+        "mixing": _MIX_SWUNG,
     },
     "cyberpunk": {
         "bpm": (120, 160),
@@ -136,6 +239,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'industrial percussion, neon-noir and menacing'
         ),
         "neighbours": frozenset(['synthware', 'techno']),
+        "mixing": _MIX_FOUR_ON_FLOOR,
     },
     "deep house": {
         "bpm": (115, 135),
@@ -154,6 +258,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'smooth pad chords, subtle percussion, hypnotic late-night groove'
         ),
         "neighbours": frozenset(['cocktail house', 'synthware', 'techno']),
+        "mixing": _MIX_FOUR_ON_FLOOR,
     },
     "healing": {
         "bpm": (50, 100),
@@ -174,6 +279,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'and spacious'
         ),
         "neighbours": frozenset(['aural', 'chillout', 'lofi - ambient']),
+        "mixing": _MIX_BEATLESS,
     },
     "lofi": {
         "bpm": (60, 110),
@@ -192,6 +298,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'jazz-tinged chords, gentle vinyl crackle, unhurried and hazy'
         ),
         "neighbours": frozenset(),
+        "mixing": _MIX_SWUNG,
     },
     "lofi - ambient": {
         "bpm": (60, 110),
@@ -210,6 +317,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'jazz-tinged chords, gentle vinyl crackle, unhurried and hazy'
         ),
         "neighbours": frozenset(['aural', 'chillout', 'healing']),
+        "mixing": _MIX_BEATLESS,
     },
     "soul jazz": {
         "bpm": (75, 140),
@@ -228,6 +336,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'Rhodes and Hammond organ, muted trumpet or sax, smoky and warm'
         ),
         "neighbours": frozenset(['chillout', 'cocktail house']),
+        "mixing": _MIX_SWUNG,
     },
     "synthware": {
         "bpm": (85, 170),
@@ -245,6 +354,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'electro drums, glitch artefacts and tape hiss, neon and driving'
         ),
         "neighbours": frozenset(['cyberpunk', 'deep house', 'techno']),
+        "mixing": _MIX_FOUR_ON_FLOOR,
     },
     "techno": {
         "bpm": (120, 160),
@@ -263,6 +373,7 @@ GENRE_DEFAULTS: dict[str, dict[str, Any]] = {
             'synths, industrial textures, relentless and dark'
         ),
         "neighbours": frozenset(['cyberpunk', 'deep house', 'synthware']),
+        "mixing": _MIX_FOUR_ON_FLOOR,
     },
 }
 
@@ -366,6 +477,35 @@ def neighbours() -> dict[str, frozenset[str]]:
     return {g: frozenset(ns) for g, ns in out.items() if ns}
 
 
+def mixing() -> dict[str, dict[str, Any]]:
+    """Every genre's mixing profile, with the defaults filled in per key."""
+    return {
+        g: {**DEFAULT_MIXING, **(d.get("mixing") or {})}
+        for g, d in all_genres().items()
+    }
+
+
+def mixing_for(genre: str | None) -> dict[str, Any]:
+    """The mixing profile for one genre; ``DEFAULT_MIXING`` when unknown."""
+    key = (genre or "").strip().lower()
+    entry = all_genres().get(key, {}).get("mixing") if key else None
+    return {**DEFAULT_MIXING, **(entry or {})}
+
+
+def mixing_guide(genre: str | None, release_sec: float = 16.0) -> str:
+    """The DJ-facing craft paragraph for ``genre``, rendered from its numbers.
+
+    Rendered, not written per genre, so the figure the model reads is the
+    figure the engine applies.
+    """
+    m = mixing_for(genre)
+    return str(m["guide"]).format(
+        max_stretch_pct=round(float(m["max_stretch"] or 0) * 100),
+        max_bpm_step=m["max_bpm_step"] if m["max_bpm_step"] is not None else "-",
+        release_sec=int(round(release_sec)),
+    )
+
+
 def is_defined(genre: str) -> bool:
     """Whether ``genre`` has a COMPLETE definition.
 
@@ -436,3 +576,4 @@ BPM_RANGES = _LiveMapping(bpm_ranges, "BPM_RANGES")
 THEMES = _LiveMapping(themes, "THEMES")
 STYLE_PROMPTS = _LiveMapping(style_prompts, "STYLE_PROMPTS")
 NEIGHBOURS = _LiveMapping(neighbours, "NEIGHBOURS")
+MIXING = _LiveMapping(mixing, "MIXING")
