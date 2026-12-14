@@ -679,17 +679,21 @@ class TestBrowserPhaseLockTempoMatching:
         payload = engine._phase_lock_payload()
         assert payload["incoming_rate"] == round(120.0 / 130.0, 6)
 
-    def test_incoming_rate_clamped_to_stretch_max(self):
-        """A huge BPM jump (60 → 180) would otherwise produce a 0.333
-        rate that's both unmusical and crashes browsers. Clamp keeps it
-        at 1/1.5 ≈ 0.667 — same safety bound as CLI's _STRETCH_MIN."""
+    def test_huge_bpm_jump_drifts_instead_of_clamping(self):
+        """60 -> 180 BPM used to ship the clamp itself (1/1.5 = 0.667) as
+        the incoming rate, held for the whole track: a fifth down on a
+        deck that does not keep pitch ('Whispered Jasmine', 2026-12-13).
+        Past the genre's ``max_stretch`` it is now a native-speed drift
+        blend, flagged as a tempo gap, with no rate at all."""
         engine = LiveEngineBrowser(crossfade_sec=12)
         engine.play(
             [_v2_track("a", bpm=60.0), _v2_track("b", bpm=180.0)]
         )
         payload = engine._phase_lock_payload()
-        from agent.phase_lock import STRETCH_RATIO_MIN
-        assert payload["incoming_rate"] == round(STRETCH_RATIO_MIN, 6)
+        assert payload["transition_style"] == "drift"
+        assert payload["drift_reason"] == "tempo_gap"
+        assert "incoming_rate" not in payload
+        assert "beat_rate_schedule" not in payload
 
     def test_outgoing_rate_is_always_one_today(self):
         """Phase 1 ships with ``outgoing_rate == 1.0`` for both small and

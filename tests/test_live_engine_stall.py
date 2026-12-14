@@ -35,7 +35,7 @@ def _track(
     duration_sec: float = 240.0,
     bpm: float = 120.0,
     camelot_key: str = "8A",
-    genre_folder: str = "lofi - ambient",
+    genre_folder: str = "lofi",
 ) -> dict:
     return {
         "id": track_id,
